@@ -22,5 +22,7 @@
         "Comlink",
         "Deno",
         "guolao"
-    ]
+    ],
+    "changelens.prompts": [],
+    "changelens.summaryPrompt": "Summarize what the change does in one or two sentences. Distinguish inferred intent from observable code behavior."
 }

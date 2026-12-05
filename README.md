@@ -79,9 +79,23 @@ The MCP server publishes a `debug_session_workflow` prompt. When an agent calls 
 
 ### ⚙️ Configuration
 
-The MCP server is **enabled by default**. Your AI agent discovers it automatically — no setup required.
+MCP is **off by default**. In a trusted workspace, add the following to VS Code **User Settings** to enable the localhost endpoint for Claude Code or another Streamable HTTP client.
 
-To disable: set `"debug-graph.mcp.enabled": false` in VS Code settings, then run `Debug: Restart MCP Server`.
+```json
+{
+    "debug-graph.mcp.port": 8765
+}
+```
+
+With VS Code open, run this from your project directory.
+
+```bash
+claude mcp add --transport http debug-graph http://127.0.0.1:8765/mcp
+```
+
+The server runs on the machine hosting the VS Code extension and accepts connections from local processes on that machine. If another VS Code window or process already uses the port, the extension reports the bind error in **Debug Graph** output.
+
+To opt into VS Code and Copilot discovery, also set `"debug-graph.mcp.enabled": true`. With discovery enabled and the port set to `0`, VS Code uses an automatically allocated port. Changes apply immediately. Set `enabled` to `false` and `port` to `0` to turn MCP off.
 
 ---
 

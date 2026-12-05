@@ -5,13 +5,18 @@ export type SerializedRange = {
     endCharacter?: number; // zero-based
 };
 
-export interface CallLocation {
+export interface StackFrameReference {
+    sessionId: string;
+    threadId: number;
+    frameId: number;
+}
+
+export interface CallLocation extends StackFrameReference {
     file: string;
     locationInCode: SerializedRange; // this is the location inside the sent code!
     fileLocationOffset: SerializedRange; // this is the location inside the file
     language: string;
     code: string;
-    frameId: number; // the id of the frame to look up the variables, this is the index inside the list on the left in the debug view
 }
 
 export type StackTraceInfo = CallLocation[];
@@ -41,5 +46,5 @@ export type ComlinkBackendApi = {
         column: number,
         frameId: number,
     ) => Promise<ValueLookupResult | undefined>;
-    setFrameId: (frameId: number) => void;
+    focusStackFrame: (frame: StackFrameReference) => Promise<void>;
 };

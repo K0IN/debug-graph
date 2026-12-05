@@ -1,29 +1,20 @@
 import {
-    CancellationToken,
     CancellationTokenSource,
     commands,
     debug,
-    EventEmitter,
     ExtensionContext,
-    lm,
-    McpHttpServerDefinition,
-    Uri,
     WebviewPanel,
     window,
-    workspace,
 } from 'vscode';
 import { ComlinkFrontendApi } from 'shared/src/index';
 import { createWebview, getVueFrontendPanelContent } from './webview/content';
 import * as Comlink from 'comlink/dist/esm/comlink';
 import { getComlinkChannel } from './webview/messaging';
 import { getStacktraceInfo } from './debug/callstack-extractor';
+import { trackStackFrames } from './inspect/stack-frames';
 import { FrontendApi } from './frontend-functions';
 import { logInfo, logError, logDebug, showOutputChannel } from './log';
-import * as http from 'http';
-import * as path from 'path';
-
-// Provided by webpack at runtime to bypass bundling for dynamic requires
-declare const __non_webpack_require__: typeof require;
+import { activateMcp } from './mcp/lifecycle';
 
 let currentFrontendRpcChannel: Comlink.Remote<ComlinkFrontendApi> | undefined = undefined;
 let currentCancellationSource: CancellationTokenSource | undefined = undefined;
@@ -64,7 +55,7 @@ async function updateViewWithStackTrace() {
     }
 }
 
-let _mcpCleanup: (() => Promise<void>) | undefined;
+let disposeMcp: (() => Promise<void>) | undefined;
 
 export async function activate(context: ExtensionContext) {
     let currentPanel: WebviewPanel | undefined = undefined;
@@ -72,152 +63,8 @@ export async function activate(context: ExtensionContext) {
     let isInitializing = false;
     let pendingUpdate = false;
 
-    const MCP_CONFIG_KEY = 'debug-graph.mcp.enabled';
-    const MCP_PROVIDER_ID = 'debugGraph.mcpProvider';
-    const mcpChangeEmitter = new EventEmitter<void>();
-    let mcpHttpServer: http.Server | undefined = undefined;
-    let mcpActive = false;
-    let mcpStartGeneration = 0;
-
-    function mcpEnabled(): boolean {
-        return workspace.getConfiguration().get<boolean>(MCP_CONFIG_KEY, true);
-    }
-
-    async function startMcp(): Promise<void> {
-        if (!mcpEnabled()) {
-            logInfo('MCP disabled by setting, skipping start');
-            return;
-        }
-        if (mcpActive) {
-            logDebug('MCP already active, skipping start');
-            return;
-        }
-        const gen = ++mcpStartGeneration;
-        try {
-            // Load the esbuild-bundled MCP module (inlines @modelcontextprotocol/*)
-            const modulePath = path.join(context.extensionUri.fsPath, 'dist', 'mcp-server.js');
-            const mcpModule = (__non_webpack_require__ || require)(modulePath) as {
-                handleStreamableHttp: (server: http.Server) => void;
-            };
-
-            const server = http.createServer();
-            mcpModule.handleStreamableHttp(server);
-
-            await new Promise<void>((resolve, reject) => {
-                server.on('error', reject);
-                server.listen(0, '127.0.0.1', () => {
-                    const addr = server.address();
-                    if (addr && typeof addr === 'object') {
-                        logInfo(`MCP HTTP server listening on ${addr.address}:${addr.port}`);
-                    }
-                    resolve();
-                });
-            });
-
-            // Check if stopMcp() was called while we were starting
-            if (gen !== mcpStartGeneration) {
-                server.close();
-                logDebug('MCP start cancelled (generation mismatch)');
-                return;
-            }
-
-            mcpHttpServer = server;
-            mcpActive = true;
-            mcpChangeEmitter.fire();
-            logInfo('MCP server started');
-        } catch (e) {
-            if (gen !== mcpStartGeneration) {
-                logDebug('MCP start error ignored (generation mismatch)');
-                return;
-            }
-            logError('Failed to start MCP:', e);
-        }
-    }
-
-    async function stopMcp(): Promise<void> {
-        logInfo('Stopping MCP server');
-        mcpActive = false;
-        mcpStartGeneration++; // Invalidate any in-flight startMcp()
-        const server = mcpHttpServer;
-        mcpHttpServer = undefined;
-        if (server) {
-            await new Promise<void>((resolve) => {
-                server.close(() => resolve());
-                // Force cleanup after 5s to avoid hanging
-                setTimeout(() => {
-                    server.closeAllConnections?.();
-                    resolve();
-                }, 5000);
-            });
-        }
-        mcpChangeEmitter.fire();
-    }
-
-    _mcpCleanup = stopMcp;
-
-    // Start MCP on activation if enabled
-    await startMcp();
-
-    // Watch for config changes
-    context.subscriptions.push(
-        workspace.onDidChangeConfiguration((e) => {
-            if (e.affectsConfiguration(MCP_CONFIG_KEY)) {
-                logInfo('MCP configuration changed');
-                if (mcpEnabled()) {
-                    startMcp();
-                } else {
-                    stopMcp();
-                }
-            }
-        }),
-    );
-
-    context.subscriptions.push(
-        lm.registerMcpServerDefinitionProvider(MCP_PROVIDER_ID, {
-            onDidChangeMcpServerDefinitions: mcpChangeEmitter.event,
-
-            provideMcpServerDefinitions: async (_token: CancellationToken) => {
-                if (!mcpActive || !mcpHttpServer) {
-                    return [];
-                }
-
-                const addr = mcpHttpServer.address();
-                if (!addr || typeof addr !== 'object') {
-                    return [];
-                }
-
-                const uri = Uri.parse(`http://127.0.0.1:${addr.port}/mcp`);
-
-                return [new McpHttpServerDefinition('Debug Graph MCP', uri, {}, context.extension.packageJSON.version)];
-            },
-
-            resolveMcpServerDefinition: async (server: McpHttpServerDefinition, _token: CancellationToken) => {
-                return server;
-            },
-        }),
-    );
-    logInfo('MCP server definition provider registered');
-
-    context.subscriptions.push(
-        commands.registerCommand('call-graph.restart-mcp', async () => {
-            if (!mcpEnabled()) {
-                window.showWarningMessage(
-                    'Debug Graph MCP is disabled. Enable it with the "debug-graph.mcp.enabled" setting.',
-                );
-                return;
-            }
-            try {
-                logInfo('Restarting MCP server...');
-                await stopMcp();
-                await startMcp();
-                logInfo('MCP server restarted successfully');
-                window.showInformationMessage('Debug Graph MCP server restarted');
-            } catch (e) {
-                logError('Failed to restart MCP server:', e);
-                window.showErrorMessage(`Failed to restart MCP server: ${e}`);
-            }
-        }),
-    );
+    disposeMcp = activateMcp(context);
+    context.subscriptions.push(trackStackFrames());
 
     const updateView = () => {
         if (!currentPanel || !currentPanel.visible) {
@@ -355,7 +202,6 @@ export async function activate(context: ExtensionContext) {
 }
 
 export async function deactivate(): Promise<void> {
-    if (_mcpCleanup) {
-        await _mcpCleanup();
-    }
+    await disposeMcp?.();
+    disposeMcp = undefined;
 }

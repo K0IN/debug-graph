@@ -13,19 +13,21 @@ const props = defineProps<{
 
 const {
   currentEditor,
+  contentHeight,
   monaco,
   MONACO_EDITOR_OPTIONS,
   setEditor: setMonacoEditor,
   setDecorators,
-  layoutEditor,
-  setupResizeObserver,
   setLineNumberOffset
 } = useMonacoEditor();
 
 const { registerStacktraceEditor, processCodeForDenseMode } = useStacktraceManagement();
 
 const isExecutedMode = computed(() => props.displayMode === 'executed');
-const isFullScopeMode = computed(() => props.displayMode === 'fullScope');
+const editorHeight = computed(() => {
+  const height = Math.max(contentHeight.value, 50);
+  return `${props.displayMode === 'fullScope' ? height : Math.min(height, 370)}px`;
+});
 
 const code = computed(() => {
   return processCodeForDenseMode(
@@ -37,60 +39,49 @@ const code = computed(() => {
 
 function setEditor(edit: editor.IStandaloneCodeEditor) {
   setMonacoEditor(edit);
-  if (!edit) return;
-
   const monacoInstance = monaco.monacoRef.value;
   if (monacoInstance) applyVscodeTheme(monacoInstance);
 
-  const lineOffset = props.traceFrame.fileLocationOffset.startLine - 1;
-  setLineNumberOffset(lineOffset);
-
   registerStacktraceEditor(edit, props.traceFrame);
-  setupResizeObserver(edit);
 
-  edit.onDidChangeModelContent(() => {
-    setDecorators(edit, props.traceFrame.locationInCode);
-    layoutEditor(edit, isFullScopeMode.value);
-
-    if (isExecutedMode.value) {
-      edit.revealLine(props.traceFrame.locationInCode.startLine + 1);
-    } else {
-      edit.revealLineInCenter(props.traceFrame.locationInCode.startLine + 1);
+  // Monaco applies wrapper height changes on its next layout. Keep the active line in view.
+  let lastHeight = edit.getLayoutInfo().height;
+  edit.onDidLayoutChange(({ height }) => {
+    if (height !== lastHeight) {
+      lastHeight = height;
+      revealActiveLine(edit);
     }
   });
 }
 
+function revealActiveLine(editor: editor.IStandaloneCodeEditor) {
+  const line = props.traceFrame.locationInCode.startLine + 1;
+  if (isExecutedMode.value) {
+    editor.revealLine(line);
+  } else {
+    editor.revealLineInCenter(line);
+  }
+}
+
 function setupEditor() {
   const editor = currentEditor.value;
-  if (!editor || !props.traceFrame) return;
+  if (!editor) return;
 
   const lineOffset = props.traceFrame.fileLocationOffset.startLine - 1;
   setLineNumberOffset(lineOffset);
 
   setDecorators(editor, props.traceFrame.locationInCode);
-  layoutEditor(editor, isFullScopeMode.value);
-
-  if (isExecutedMode.value) {
-    editor.revealLine(props.traceFrame.locationInCode.startLine + 1);
-  } else {
-    editor.revealLineInCenter(props.traceFrame.locationInCode.startLine + 1);
-  }
+  revealActiveLine(editor);
 }
 
-// Watchers
-watch([currentEditor, code, () => props.displayMode], () => {
-  try {
-    setupEditor();
-  } catch (e) {
-    console.error('Error while setting up editor', e);
-  }
-});
+watch([currentEditor, code, () => props.displayMode], setupEditor, { flush: 'post' });
 </script>
 
 <template>
   <vue-monaco-editor
     class="stacktrace-monaco-editor"
     :value="code"
+    :height="editorHeight"
     :options="MONACO_EDITOR_OPTIONS"
     :language="traceFrame.language"
     @mount="setEditor"
@@ -99,13 +90,6 @@ watch([currentEditor, code, () => props.displayMode], () => {
 
 <style scoped>
 .stacktrace-monaco-editor {
-  min-width: 100px;
-  min-height: 50px;
-  width: 100%;
-}
-
-/* Override Monaco editor internal sizing */
-.stacktrace-monaco-editor :deep(.monaco-editor) {
-  width: 100% !important;
+  min-width: 0;
 }
 </style>

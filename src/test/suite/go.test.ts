@@ -2,7 +2,10 @@ import * as assert from 'assert';
 import path from 'path';
 import * as vscode from 'vscode';
 import { getStacktraceInfo } from '../../debug/callstack-extractor';
+import { trackStackFrames } from '../../inspect/stack-frames';
+import { FrontendApi } from '../../frontend-functions';
 import { getCurrentValueForPosition } from '../../inspect';
+import { callDebugFunction } from '../../inspect/typed-debug';
 import { executeWithBreakpoints } from './execute-helper';
 import { validateStacktraceInfo, validateVariableLookup } from './validators';
 
@@ -18,6 +21,47 @@ suite('Test golang compatibility', function () {
   this.afterEach(async () => {
     await vscode.debug.stopDebugging();
     vscode.debug.removeBreakpoints(vscode.debug.breakpoints);
+  });
+
+  test('[golang] Focus stack frames with native navigation', async () => {
+    const tracker = trackStackFrames();
+    try {
+      const program = path.resolve(__dirname, '../../../test_code/go/main.go');
+      await executeWithBreakpoints({
+        type: 'go',
+        request: 'launch',
+        name: 'Focus Go stack frames',
+        program,
+      }, [new vscode.SourceBreakpoint(new vscode.Location(vscode.Uri.file(program), new vscode.Position(17, 0)))]);
+
+      const frames = await getStacktraceInfo();
+      assert.ok(frames.length >= 5, 'Expected several recursive frames');
+      const availableCommands = await vscode.commands.getCommands();
+      assert.ok(availableCommands.includes('workbench.debug.action.focusCallStackView'));
+
+      for (const [index, n] of [[3, '4'], [1, '2'], [0, '1']] as const) {
+        const target = frames[index];
+        await FrontendApi.focusStackFrame(target);
+        const active = vscode.debug.activeStackItem;
+        assert.ok(active && 'frameId' in active);
+        assert.equal(active.session.id, target.sessionId);
+        assert.equal(active.threadId, target.threadId);
+        const value = await callDebugFunction('evaluate', { frameId: active.frameId, expression: 'n', context: 'watch' });
+        assert.equal(value.result, n, 'Selected the correct recursive frame');
+      }
+
+      const top = frames[0];
+      const { stackFrames } = await callDebugFunction('stackTrace', { threadId: top.threadId });
+      const runtimeFrame = stackFrames.find((frame) => frame.presentationHint === 'subtle');
+      assert.ok(runtimeFrame, 'Expected Delve to mark a runtime frame as subtle');
+      await FrontendApi.focusStackFrame({ ...top, frameId: runtimeFrame.id });
+      const active = vscode.debug.activeStackItem;
+      assert.ok(active && 'frameId' in active);
+      const value = await callDebugFunction('evaluate', { frameId: active.frameId, expression: 'n', context: 'watch' });
+      assert.equal(value.result, '1', 'Opening the Call Stack keeps the selected frame');
+    } finally {
+      tracker.dispose();
+    }
   });
 
   test('[golang] Test Call Stack', async () => {

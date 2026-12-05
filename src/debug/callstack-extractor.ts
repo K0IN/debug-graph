@@ -7,6 +7,7 @@ import { logDebug, logWarn } from '../log';
 
 // Concurrency limit for parallel file operations
 const MAX_CONCURRENT_FRAMES = 10;
+const MAX_STACK_FRAMES = 200;
 // Timeout for individual frame processing (ms)
 const FRAME_TIMEOUT_MS = 5000;
 // Timeout for workspace file search (ms)
@@ -27,6 +28,7 @@ type FileCacheEntry = {
     document: TextDocument;
     symbols: DocumentSymbol[];
 };
+type FrameLocation = Omit<CallLocation, 'sessionId' | 'threadId'>;
 
 async function getWorkspaceFilesOnce(): Promise<Uri[]> {
     const now = Date.now();
@@ -191,7 +193,7 @@ async function tryGetCallLocation(
         `tryGetCallLocation frame ${frame.id}: file=${file.path}, line=${frame.line}, func=${frame.name}, language=${language}, symbolLine=${symbolLocation?.start.line}, symbolEndLine=${symbolLocation?.end.line}, codeLen=${code?.length ?? 0}`,
     );
 
-    return <CallLocation>{
+    return <FrameLocation>{
         code,
         file: file.path,
         frameId: frame.id,
@@ -208,7 +210,7 @@ async function tryGetCallLocation(
     };
 }
 
-function stubCallLocation(frame: DebugProtocol.StackFrame): CallLocation {
+function stubCallLocation(frame: DebugProtocol.StackFrame): FrameLocation {
     const rawPath = frame.source?.path;
     const path = normalizeSourcePath(rawPath);
     const name = frame.source?.name;
@@ -253,7 +255,7 @@ async function getCallLocation(
     frame: DebugProtocol.StackFrame,
     token: CancellationToken,
     fileCache?: Map<string, FileCacheEntry>,
-): Promise<CallLocation> {
+): Promise<FrameLocation> {
     if (!frame.source?.path) {
         logDebug(`getCallLocation: frame ${frame.id} has no source path`);
         return stubCallLocation(frame);
@@ -329,18 +331,17 @@ async function getCallLocation(
 }
 
 export async function getStacktraceInfo(token?: CancellationToken): Promise<StackTraceInfo> {
-    if (!debug.activeDebugSession) {
+    const stackItem = debug.activeStackItem;
+    const session = stackItem?.session ?? debug.activeDebugSession;
+    if (!session) {
         logDebug('getStacktraceInfo: no active debug session');
         return [];
     }
 
     logDebug('getStacktraceInfo: fetching stack frames');
     const fetchStart = Date.now();
-    const stackFrames = await callDebugFunction('stackTrace', {
-        threadId: debug.activeStackItem?.threadId ?? 1,
-        startFrame: 0,
-        levels: 200,
-    });
+    const threadId = stackItem?.threadId ?? 1;
+    const stackFrames = await callDebugFunction('stackTrace', { threadId, levels: MAX_STACK_FRAMES }, session);
     logDebug(`getStacktraceInfo: got ${stackFrames.stackFrames.length} frames in ${Date.now() - fetchStart}ms`);
 
     // Log raw frame info for debugging
@@ -381,5 +382,5 @@ export async function getStacktraceInfo(token?: CancellationToken): Promise<Stac
     }
     logDebug(`Stacktrace info fetched, frames: ${callLocations.length}`);
 
-    return callLocations;
+    return callLocations.map((location) => ({ ...location, sessionId: session.id, threadId }));
 }

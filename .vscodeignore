@@ -8,6 +8,7 @@ src/**
 webpack.config.js
 vsc-extension-quickstart.md
 **/tsconfig.json
+tsconfig.mcp.json
 **/.eslintrc.json
 **/*.map
 **/*.ts

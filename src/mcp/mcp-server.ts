@@ -2,49 +2,84 @@
 
 // MCP HTTP server — runs in-process in the extension host.
 // Bundled via esbuild into dist/mcp-server.js (CJS, self-contained).
-// The extension loads this module with __non_webpack_require__ and passes
+// The extension loads this module on demand and passes
 // an http.Server to handleStreamableHttp().
 
 import { McpServer } from '@modelcontextprotocol/server';
 import { NodeStreamableHTTPServerTransport } from '@modelcontextprotocol/node';
-import type { IncomingMessage, ServerResponse } from 'http';
-import type { Server } from 'http';
+import type { Server } from 'node:http';
 import { z } from 'zod';
 import { debug, commands, workspace, SourceBreakpoint, FunctionBreakpoint, Location, Range, Uri } from 'vscode';
+import type { DebugConfiguration, WorkspaceFolder } from 'vscode';
 import { callDebugFunction } from '../inspect/typed-debug';
 import type { DebugProtocol } from '@vscode/debugprotocol';
+import { logError } from '../log';
 
-export function handleStreamableHttp(server: Server): void {
-    const mcpServer = createMcpServer();
-
-    server.on('request', async (req: IncomingMessage, res: ServerResponse) => {
-        if (req.url === '/mcp' && req.method !== 'POST') {
-            res.writeHead(405, { Allow: 'POST' }).end();
-            return;
-        }
+export function handleStreamableHttp(server: Server, version: string): void {
+    server.on('request', async (req, res) => {
         if (req.url !== '/mcp') {
             res.writeHead(404).end();
             return;
         }
-
-        const transport = new NodeStreamableHTTPServerTransport({
-            sessionIdGenerator: undefined,
-        });
-
-        await mcpServer.connect(transport);
-
-        res.on('close', () => {
-            transport.close();
-        });
-
-        await transport.handleRequest(req, res);
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+            res.writeHead(503).end();
+            return;
+        }
+        const hosts = [`127.0.0.1:${address.port}`, `localhost:${address.port}`];
+        if (address.port === 80) {
+            hosts.push('127.0.0.1', 'localhost');
+        }
+        const host = req.headers.host?.toLowerCase();
+        const origin = req.headers.origin;
+        if (!host || !hosts.includes(host) || (origin !== undefined && origin !== new URL(`http://${host}`).origin)) {
+            res.writeHead(403).end();
+            return;
+        }
+        if (req.method !== 'POST') {
+            res.writeHead(405, { Allow: 'POST' }).end();
+            return;
+        }
+        try {
+            // Stateless transports belong to a single request, including their MCP server.
+            const mcpServer = createMcpServer(version);
+            const transport = new NodeStreamableHTTPServerTransport({ enableJsonResponse: true });
+            res.once('close', () => {
+                void transport.close().catch((error) => logError('Failed to close MCP transport:', error));
+            });
+            await mcpServer.connect(transport);
+            await transport.handleRequest(req, res);
+        } catch (error) {
+            logError('MCP request failed:', error);
+            if (res.headersSent) {
+                res.destroy();
+            } else {
+                res.writeHead(500).end();
+            }
+        }
     });
 }
 
-function createMcpServer(): McpServer {
+function launchConfigurations(folder: WorkspaceFolder): DebugConfiguration[] {
+    const configs = workspace.getConfiguration('launch', folder.uri).get<DebugConfiguration[]>('configurations', []);
+    return Array.isArray(configs) ? configs : [];
+}
+
+function findLaunchFolder(configName: string | undefined): WorkspaceFolder | undefined {
+    const folders = workspace.workspaceFolders ?? [];
+    if (!configName) {
+        return folders[0];
+    }
+    return (
+        folders.find((folder) => launchConfigurations(folder).some((config) => config?.name === configName)) ??
+        folders[0]
+    );
+}
+
+function createMcpServer(version: string): McpServer {
     const server = new McpServer({
         name: 'debug-graph-mcp',
-        version: '0.0.0',
+        version,
     });
 
     const ok = (text: string) => ({ content: [{ type: 'text' as const, text }] });
@@ -54,15 +89,10 @@ function createMcpServer(): McpServer {
     });
     const RESTART_TIMEOUT_MS = 5000;
     const WAIT_BREAKPOINT_TIMEOUT_MS = 30000;
-    const json = (data: unknown) => {
-        const base: { content: { type: 'text'; text: string }[]; structuredContent?: Record<string, unknown> } = {
-            content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }],
-        };
-        if (data !== null && data !== undefined) {
-            base.structuredContent = data as Record<string, unknown>;
-        }
-        return base;
-    };
+    const json = (structuredContent: Record<string, unknown>, data: unknown = structuredContent) => ({
+        ...ok(JSON.stringify(data, null, 2)),
+        structuredContent,
+    });
 
     server.registerTool(
         'get_active_session',
@@ -71,26 +101,28 @@ function createMcpServer(): McpServer {
             annotations: { readOnlyHint: true },
             description:
                 'Show the current debug session. Returns {id, name, type, configuration} or null if none is running.',
-            outputSchema: z
-                .object({
-                    id: z.string(),
-                    name: z.string(),
-                    type: z.string(),
-                })
-                .passthrough()
-                .nullable(),
+            outputSchema: z.object({
+                session: z
+                    .object({
+                        id: z.string(),
+                        name: z.string(),
+                        type: z.string(),
+                    })
+                    .passthrough()
+                    .nullable(),
+            }),
         },
         async () => {
-            const session = debug.activeDebugSession;
-            if (!session) {
-                return json(null);
-            }
-            return json({
-                id: session.id,
-                name: session.name,
-                type: session.type,
-                configuration: session.configuration,
-            });
+            const active = debug.activeDebugSession;
+            const session = active
+                ? {
+                      id: active.id,
+                      name: active.name,
+                      type: active.type,
+                      configuration: active.configuration,
+                  }
+                : null;
+            return json({ session }, session);
         },
     );
 
@@ -101,46 +133,29 @@ function createMcpServer(): McpServer {
             annotations: { readOnlyHint: true },
             description:
                 'List available debug configurations from .vscode/launch.json. Returns [{name, type, request, program?, ...}]. Use a configName from this list with start_debug.',
-            outputSchema: z.array(
-                z
-                    .object({
-                        name: z.string().optional(),
-                        type: z.string().optional(),
-                        request: z.string().optional(),
-                    })
-                    .passthrough(),
-            ),
+            outputSchema: z.object({
+                configurations: z.array(
+                    z
+                        .object({
+                            name: z.string().optional(),
+                            type: z.string().optional(),
+                            request: z.string().optional(),
+                        })
+                        .passthrough(),
+                ),
+            }),
         },
         async () => {
-            const folders = workspace.workspaceFolders;
-            if (!folders || folders.length === 0) {
-                return json([]);
+            const configurations = (workspace.workspaceFolders ?? []).flatMap(launchConfigurations);
+            if (configurations.length === 0) {
+                return {
+                    ...ok(
+                        'No launch configurations found. You can still use start_debug with manual type+name+request+program.',
+                    ),
+                    structuredContent: { configurations },
+                };
             }
-            const configs: unknown[] = [];
-            for (const folder of folders) {
-                const launchPath = Uri.joinPath(folder.uri, '.vscode', 'launch.json');
-                try {
-                    const content = await workspace.fs.readFile(launchPath);
-                    const parsed = JSON.parse(new TextDecoder().decode(content));
-                    if (parsed.configurations && Array.isArray(parsed.configurations)) {
-                        configs.push(...parsed.configurations);
-                    }
-                } catch {
-                    // No launch.json or unparseable — skip this folder
-                }
-            }
-            // Validate output against outputSchema by returning json.
-            // Include a hint in the text content when empty, but always return valid array.
-            const result = json(configs);
-            if (configs.length === 0) {
-                result.content = [
-                    {
-                        type: 'text' as const,
-                        text: 'No launch.json found or empty. You can still use start_debug with manual type+name+request+program.',
-                    },
-                ];
-            }
-            return result;
+            return json({ configurations }, configurations);
         },
     );
 
@@ -178,7 +193,7 @@ function createMcpServer(): McpServer {
                 return fail('No active debug session');
             }
             const threadId = args.threadId ?? debug.activeStackItem?.threadId;
-            if (!threadId) {
+            if (threadId === undefined) {
                 return fail('No thread ID — pass one or make sure the program is paused');
             }
             try {
@@ -230,35 +245,40 @@ function createMcpServer(): McpServer {
             inputSchema: z.object({
                 frameId: z.number().optional().describe('Frame ID from get_stack_trace. Omit for the active frame.'),
             }),
-            outputSchema: z.array(
-                z.object({
-                    scope: z.string(),
-                    name: z.string(),
-                    value: z.string(),
-                    type: z.string().optional(),
-                }),
-            ),
+            outputSchema: z.object({
+                variables: z.array(
+                    z.object({
+                        scope: z.string(),
+                        name: z.string(),
+                        value: z.string(),
+                        type: z.string().optional(),
+                    }),
+                ),
+            }),
         },
         async (args) => {
             try {
-                const stackItem = debug.activeStackItem;
-                if (!stackItem) {
-                    return fail('No active stack item');
+                const session = debug.activeDebugSession;
+                if (!session) {
+                    return fail('No active debug session');
                 }
-                const stackFrame = stackItem as { frameId?: number };
-                const frameId = args.frameId ?? stackFrame.frameId;
+                const stackItem = debug.activeStackItem;
+                const activeFrame =
+                    stackItem?.session.id === session.id && 'frameId' in stackItem ? stackItem : undefined;
+                const frameId = args.frameId ?? activeFrame?.frameId;
                 if (frameId === undefined) {
                     return fail('No frame ID available');
                 }
-                const scopesResponse = await callDebugFunction('scopes', { frameId: frameId });
-                if (scopesResponse.scopes.length === 0) {
-                    return json([]);
-                }
+                const scopesResponse = await callDebugFunction('scopes', { frameId }, session);
                 const allVars: { scope: string; name: string; value: string; type?: string }[] = [];
                 for (const scope of scopesResponse.scopes) {
-                    const variablesResponse = await callDebugFunction('variables', {
-                        variablesReference: scope.variablesReference,
-                    });
+                    const variablesResponse = await callDebugFunction(
+                        'variables',
+                        {
+                            variablesReference: scope.variablesReference,
+                        },
+                        session,
+                    );
                     for (const v of variablesResponse.variables) {
                         allVars.push({
                             scope: scope.name,
@@ -268,7 +288,7 @@ function createMcpServer(): McpServer {
                         });
                     }
                 }
-                return json(allVars);
+                return json({ variables: allVars }, allVars);
             } catch (e) {
                 return fail(e);
             }
@@ -282,18 +302,20 @@ function createMcpServer(): McpServer {
             annotations: { readOnlyHint: true },
             description:
                 'List all breakpoints that are already set. Returns [{id, enabled, file?, line?, functionName?, condition?, hitCondition?, logMessage?}].',
-            outputSchema: z.array(
-                z.object({
-                    id: z.string(),
-                    enabled: z.boolean(),
-                    file: z.string().optional(),
-                    line: z.number().optional(),
-                    functionName: z.string().optional(),
-                    condition: z.string().optional(),
-                    hitCondition: z.string().optional(),
-                    logMessage: z.string().optional(),
-                }),
-            ),
+            outputSchema: z.object({
+                breakpoints: z.array(
+                    z.object({
+                        id: z.string(),
+                        enabled: z.boolean(),
+                        file: z.string().optional(),
+                        line: z.number().optional(),
+                        functionName: z.string().optional(),
+                        condition: z.string().optional(),
+                        hitCondition: z.string().optional(),
+                        logMessage: z.string().optional(),
+                    }),
+                ),
+            }),
         },
         async () => {
             try {
@@ -320,7 +342,7 @@ function createMcpServer(): McpServer {
                     }
                     return base;
                 });
-                return json(breakpoints);
+                return json({ breakpoints }, breakpoints);
             } catch (e) {
                 return fail(e);
             }
@@ -347,7 +369,6 @@ function createMcpServer(): McpServer {
                         "Frame ID from get_stack_trace. Evaluate in this frame's context. Omit for the active frame.",
                     ),
             }),
-            outputSchema: z.string(),
         },
         async (args) => {
             const session = debug.activeDebugSession;
@@ -359,11 +380,12 @@ function createMcpServer(): McpServer {
                     expression: args.expression,
                     context: 'repl',
                 };
-                if (args.frameId !== undefined) {
-                    evaluateArgs.frameId = args.frameId;
-                }
+                const stackItem = debug.activeStackItem;
+                const activeFrame =
+                    stackItem?.session.id === session.id && 'frameId' in stackItem ? stackItem : undefined;
+                evaluateArgs.frameId = args.frameId ?? activeFrame?.frameId;
                 const response = await callDebugFunction('evaluate', evaluateArgs);
-                return json(response.result);
+                return ok(response.result);
             } catch (e) {
                 return fail(e);
             }
@@ -376,7 +398,7 @@ function createMcpServer(): McpServer {
             title: 'Start Debug Session',
             annotations: { destructiveHint: true },
             description:
-                'Start debugging. Use a configName from list_debug_configs, or build one with type + name + request + program. Returns {id, name, type, configuration} on success. Check get_active_session first to avoid duplicate sessions.',
+                'Start debugging. Use a configName from list_debug_configs, or build one with type + name + request + program. Returns {id, name, type} on success. Check get_active_session first to avoid duplicate sessions.',
             inputSchema: z.object({
                 configName: z.string().optional().describe('Name of the launch.json debug config to run.'),
                 type: z.string().optional().describe('Debugger type, such as "node", "python", or "go".'),
@@ -434,13 +456,15 @@ function createMcpServer(): McpServer {
                 } else {
                     return fail('Provide configName, or type+name+request');
                 }
-                const folder = workspace.workspaceFolders?.[0];
-                const started = await debug.startDebugging(folder ?? undefined, config);
+                const started = await debug.startDebugging(findLaunchFolder(args.configName), config);
                 if (!started) {
                     return fail('Failed to start debug session — check the config and adapter');
                 }
                 // debug.startDebugging returns boolean — read the active session after it starts
-                const session = debug.activeDebugSession!;
+                const session = debug.activeDebugSession;
+                if (!session) {
+                    return fail('The debug session ended before VS Code reported it as active');
+                }
                 return json({ id: session.id, name: session.name, type: session.type });
             } catch (e) {
                 return fail(e);
@@ -465,38 +489,43 @@ function createMcpServer(): McpServer {
             }),
         },
         async (args) => {
-            const oldSession = debug.activeDebugSession;
-            if (oldSession) {
-                try {
-                    await commands.executeCommand('workbench.action.debug.stop');
-                } catch {
-                    // Session may already be gone
-                }
-                // Wait up to 5s for the session to actually terminate
-                const ended = await new Promise<boolean>((resolve) => {
-                    const t = setTimeout(() => {
-                        sub.dispose();
-                        resolve(false);
-                    }, RESTART_TIMEOUT_MS);
-                    const sub = debug.onDidTerminateDebugSession((s) => {
-                        if (s.id === oldSession.id) {
-                            clearTimeout(t);
-                            sub.dispose();
-                            resolve(true);
-                        }
-                    });
-                });
-                if (!ended) {
-                    return fail('Previous session did not end within 5s. Try "stop_debug" manually first.');
-                }
-            }
             try {
-                const folder = workspace.workspaceFolders?.[0];
-                const started = await debug.startDebugging(folder ?? undefined, args.configName);
+                const oldSession = debug.activeDebugSession;
+                if (oldSession) {
+                    const ended = await new Promise<boolean>((resolve, reject) => {
+                        const timer = setTimeout(() => finish(false), RESTART_TIMEOUT_MS);
+                        const subscription = debug.onDidTerminateDebugSession((session) => {
+                            if (session.id === oldSession.id) {
+                                finish(true);
+                            }
+                        });
+                        function cleanup(): void {
+                            clearTimeout(timer);
+                            subscription.dispose();
+                        }
+                        function finish(terminated: boolean): void {
+                            cleanup();
+                            resolve(terminated);
+                        }
+                        void Promise.resolve()
+                            .then(() => debug.stopDebugging(oldSession))
+                            .catch((error) => {
+                                cleanup();
+                                reject(error);
+                            });
+                    });
+                    if (!ended) {
+                        return fail('Previous session did not end within 5s. Try "stop_debug" manually first.');
+                    }
+                }
+                const started = await debug.startDebugging(findLaunchFolder(args.configName), args.configName);
                 if (!started) {
                     return fail('Failed to restart — check the config and adapter');
                 }
-                const session = debug.activeDebugSession!;
+                const session = debug.activeDebugSession;
+                if (!session) {
+                    return fail('The debug session ended before VS Code reported it as active');
+                }
                 return json({ id: session.id, name: session.name, type: session.type });
             } catch (e) {
                 return fail(e);
@@ -537,21 +566,20 @@ function createMcpServer(): McpServer {
                     .describe('1-based start line (inclusive). Omit to read the whole file.'),
                 endLine: z.number().optional().describe('1-based end line (inclusive). Omit to read to end.'),
             }),
-            outputSchema: z.string(),
         },
         async (args) => {
             try {
                 const uri = Uri.file(args.file);
                 const content = new TextDecoder().decode(await workspace.fs.readFile(uri));
-                if (args.startLine !== undefined) {
+                if (args.startLine !== undefined || args.endLine !== undefined) {
                     // Normalize line endings so \r\n and \r count as single line breaks
                     const normalized = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
                     const lines = normalized.split('\n');
-                    const start = Math.max(0, args.startLine - 1);
+                    const start = Math.max(0, (args.startLine ?? 1) - 1);
                     const end = args.endLine !== undefined ? Math.min(lines.length, args.endLine) : lines.length;
-                    return json(lines.slice(start, end).join('\n'));
+                    return ok(lines.slice(start, end).join('\n'));
                 }
-                return json(content);
+                return ok(content);
             } catch (e) {
                 return fail(e);
             }
@@ -568,10 +596,10 @@ function createMcpServer(): McpServer {
         },
         async () => {
             try {
-                await commands.executeCommand('workbench.action.debug.stop');
+                await debug.stopDebugging();
                 return ok('Debug session stopped');
-            } catch {
-                return ok('Ok');
+            } catch (error) {
+                return fail(error);
             }
         },
     );
@@ -584,7 +612,13 @@ function createMcpServer(): McpServer {
             description:
                 'Wait until the debugged program pauses (e.g. at a breakpoint). Use after start_debug, resume, or any step. Returns {reason, threadId, sessionId} on success. If it times out, check get_active_session — the session may have ended.',
             inputSchema: z.object({
-                timeout: z.number().optional().describe('Max wait time in milliseconds (default 30000).'),
+                timeout: z
+                    .number()
+                    .int()
+                    .min(0)
+                    .max(2_147_483_647)
+                    .optional()
+                    .describe('Max wait time in milliseconds (default 30000).'),
             }),
             outputSchema: z.object({
                 reason: z.string(),
@@ -592,59 +626,51 @@ function createMcpServer(): McpServer {
                 sessionId: z.string(),
             }),
         },
-        async (args) => {
+        async (args, { mcpReq: { signal } }) => {
             const timeoutMs = args.timeout ?? WAIT_BREAKPOINT_TIMEOUT_MS;
             const session = debug.activeDebugSession;
             if (!session) {
                 return fail('No active debug session — start a debug session first');
             }
 
-            // If already paused, return immediately — avoid waiting for an event that already fired
-            if (debug.activeStackItem) {
+            const activeStackItem = debug.activeStackItem;
+            if (activeStackItem?.session.id === session.id) {
                 return json({
                     reason: 'already paused',
-                    threadId: debug.activeStackItem.threadId,
+                    threadId: activeStackItem.threadId,
                     sessionId: session.id,
                 });
             }
 
             return new Promise((resolve) => {
-                // Re-check after subscribing — program may have paused between the
-                // early-return check above and subscribing here
-                if (debug.activeStackItem && debug.activeDebugSession?.id === session.id) {
-                    resolve(
-                        json({
-                            reason: 'already paused',
-                            threadId: debug.activeStackItem.threadId,
-                            sessionId: session.id,
-                        }),
-                    );
-                    return;
-                }
-
-                const timer = setTimeout(() => {
-                    subscription.dispose();
-                    resolve(
-                        fail(
-                            `Timed out waiting for breakpoint after ${timeoutMs}ms. The program may be running without hitting a breakpoint, or may have finished. Try calling "pause" to see where it is, or "get_active_session" to check if the session ended.`,
-                        ),
-                    );
-                }, timeoutMs);
-
-                const subscription = debug.onDidReceiveDebugSessionCustomEvent((e) => {
-                    if (e.session.id === session.id && e.event === 'stopped') {
-                        clearTimeout(timer);
-                        subscription.dispose();
-                        const body = e.body as { threadId?: number; reason?: string } | undefined;
-                        resolve(
-                            json({
-                                reason: body?.reason ?? 'stopped',
-                                threadId: body?.threadId,
-                                sessionId: e.session.id,
-                            }),
-                        );
+                const stopped = debug.onDidChangeActiveStackItem((item) => {
+                    if (item?.session.id === session.id) {
+                        finish(json({ reason: 'stopped', threadId: item.threadId, sessionId: session.id }));
                     }
                 });
+                const terminated = debug.onDidTerminateDebugSession((ended) => {
+                    if (ended.id === session.id) {
+                        finish(fail('Debug session ended before reaching a breakpoint'));
+                    }
+                });
+                const timer = setTimeout(
+                    () => finish(fail(`Timed out waiting for breakpoint after ${timeoutMs}ms`)),
+                    timeoutMs,
+                );
+                function finish(result: ReturnType<typeof json> | ReturnType<typeof fail>): void {
+                    clearTimeout(timer);
+                    stopped.dispose();
+                    terminated.dispose();
+                    signal.removeEventListener('abort', cancel);
+                    resolve(result);
+                }
+                function cancel(): void {
+                    finish(fail('Cancelled waiting for a breakpoint'));
+                }
+                signal.addEventListener('abort', cancel, { once: true });
+                if (signal.aborted) {
+                    cancel();
+                }
             });
         },
     );
@@ -816,7 +842,7 @@ function createMcpServer(): McpServer {
         'debug_session_workflow',
         {
             title: 'Debug Session Workflow',
-            description: `Debug workflow for agents. 18 tools available.
+            description: `Debug workflow for agents. 20 tools available.
 
 Session: get_active_session, list_debug_configs, start_debug (returns {id,name,type}), stop_debug, restart
 Breakpoints: list_breakpoints, set_breakpoint, remove_breakpoint

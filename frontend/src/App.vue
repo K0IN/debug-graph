@@ -77,7 +77,7 @@ useMonacoGlobalInit(initGlobalMonaco);
       "
       :traceFrame="traceFrame.traceFrame"
       @open-file="fn.showFile"
-      @set-stack-frame-id="fn.setFrameId"
+      @focus-stack-frame="fn.focusStackFrame"
       :displayMode="settings.displayMode"
     >
     </callstack_view>

@@ -25,7 +25,7 @@
         "Visualization"
     ],
     "activationEvents": [
-        "onFinishedLoading",
+        "onStartupFinished",
         "onDebug",
         "onWebviewPanel:graph-visualization"
     ],
@@ -36,8 +36,17 @@
             "properties": {
                 "debug-graph.mcp.enabled": {
                     "type": "boolean",
-                    "default": true,
-                    "description": "Enable the Debug Graph MCP server. Restart VS Code or run 'Debug: Restart MCP Server' after changing."
+                    "default": false,
+                    "scope": "machine",
+                    "description": "Advertise the Debug Graph MCP server to VS Code and Copilot."
+                },
+                "debug-graph.mcp.port": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535,
+                    "default": 0,
+                    "scope": "machine",
+                    "description": "Set a fixed localhost port to enable MCP access for external clients. Use 0 to let VS Code choose a port when MCP discovery is enabled."
                 }
             }
         },
@@ -91,8 +100,8 @@
         "watch-frontend": "cd frontend && npm run watch",
         "lint": "eslint . --ext ts",
         "compile": "webpack && npm run compile:mcp",
-        "compile:mcp": "esbuild src/mcp/mcp-server.ts --bundle --platform=node --target=node22 --outfile=dist/mcp-server.js --format=cjs --external:vscode",
-        "watch": "npm run compile-frontend && webpack --watch",
+        "compile:mcp": "tsc -p tsconfig.mcp.json && esbuild src/mcp/mcp-server.ts --bundle --platform=node --target=node22 --outfile=dist/mcp-server.js --format=cjs --external:vscode",
+        "watch": "npm run compile-frontend && npm run compile:mcp && webpack --watch",
         "lint-all": "npm run lint && npm run lint-frontend",
         "compile-all": "npm run compile && npm run compile-frontend",
         "watch-all": "npm run watch && npm run watch-frontend",

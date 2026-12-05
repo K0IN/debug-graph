@@ -1,4 +1,4 @@
-import { CancellationToken, debug } from 'vscode';
+import { CancellationToken, debug, DebugSession } from 'vscode';
 import type { DebugProtocol } from '@vscode/debugprotocol';
 import { VariableInfo } from 'shared/src';
 import { logDebug, logError } from '../log';
@@ -16,13 +16,13 @@ const MAX_RECURSION_DEPTH = 3;
 async function callDebugFunctionWithTimeout<T, R>(
     endpoint: string,
     param: T,
-    timeoutMs: number = DEBUG_REQUEST_TIMEOUT_MS,
+    debugSession = debug.activeDebugSession,
 ): Promise<R> {
-    const debugSession = debug.activeDebugSession;
     if (!debugSession) {
         throw new Error('No active debug session');
     }
 
+    const timeoutMs = DEBUG_REQUEST_TIMEOUT_MS;
     logDebug(`DAP request: ${endpoint} (timeout: ${timeoutMs}ms)`);
     const start = Date.now();
 
@@ -50,10 +50,12 @@ async function callDebugFunctionWithTimeout<T, R>(
 export async function callDebugFunction(
     endpoint: 'stackTrace',
     param: DebugProtocol.StackTraceArguments,
+    session?: DebugSession,
 ): Promise<DebugProtocol.StackTraceResponse['body']>;
 export async function callDebugFunction(
     endpoint: 'scopes',
     param: DebugProtocol.ScopesArguments,
+    session?: DebugSession,
 ): Promise<DebugProtocol.ScopesResponse['body']>;
 export async function callDebugFunction(
     endpoint: 'evaluate',
@@ -62,10 +64,11 @@ export async function callDebugFunction(
 export async function callDebugFunction(
     endpoint: 'variables',
     param: DebugProtocol.VariablesArguments,
+    session?: DebugSession,
 ): Promise<DebugProtocol.VariablesResponse['body']>;
 export async function callDebugFunction(endpoint: 'threads', param: {}): Promise<DebugProtocol.ThreadsResponse['body']>;
-export async function callDebugFunction<T, R>(endpoint: string, param: T) {
-    return callDebugFunctionWithTimeout<T, R>(endpoint, param);
+export async function callDebugFunction<T, R>(endpoint: string, param: T, session?: DebugSession) {
+    return callDebugFunctionWithTimeout<T, R>(endpoint, param, session);
 }
 
 export async function getVariablesRecursive(

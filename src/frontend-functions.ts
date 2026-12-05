@@ -1,24 +1,23 @@
-import { ComlinkBackendApi } from 'shared/src';
+import type { ComlinkBackendApi, StackFrameReference } from 'shared/src';
 import {
     CancellationTokenSource,
     commands,
     debug,
     DebugStackFrame,
+    DebugThread,
+    Disposable,
     Selection,
     TextEditorRevealType,
     Uri,
     window,
     workspace,
 } from 'vscode';
+import { getFramePosition } from './inspect/stack-frames';
 import { getCurrentValueForPosition } from './inspect';
 import { logDebug, logError, logWarn } from './log';
 
-const FRAME_SWITCH_TIMEOUT_MS = 5000;
-const FRAME_SWITCH_DELAY_MS = 200;
-
-function delay(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const FRAME_FOCUS_TIMEOUT_MS = 1500;
+let pendingFrameFocus = Promise.resolve();
 
 async function showFile(path: string, line: number) {
     try {
@@ -33,107 +32,85 @@ async function showFile(path: string, line: number) {
     }
 }
 
-async function setDebugFrame(frameId: number) {
-    // Guard: check if debug session is active
-    if (!debug.activeDebugSession) {
-        logWarn('No active debug session, cannot switch frame');
-        return;
-    }
+function isTargetThread(
+    item: DebugStackFrame | DebugThread | undefined,
+    target: StackFrameReference,
+): item is DebugStackFrame | DebugThread {
+    return item?.session.id === target.sessionId && item.threadId === target.threadId;
+}
 
-    logDebug(`setDebugFrame: attempting to switch to frameId=${frameId}`);
-    const startTime = Date.now();
-
-    const shouldAbort = (): boolean => {
-        if (Date.now() - startTime > FRAME_SWITCH_TIMEOUT_MS) {
-            logWarn(`Frame switch to ${frameId} timed out after ${FRAME_SWITCH_TIMEOUT_MS}ms`);
-            return true;
-        }
-        return false;
-    };
-
-    // If activeStackItem is a thread (no frameId), select the top frame first
-    let currentFrame = debug.activeStackItem as DebugStackFrame | undefined;
-    if (!currentFrame?.frameId) {
-        logDebug('setDebugFrame: activeStackItem is a thread, selecting top frame');
-        await commands.executeCommand('workbench.action.debug.callStackTop');
-        await delay(FRAME_SWITCH_DELAY_MS);
-        currentFrame = debug.activeStackItem as DebugStackFrame | undefined;
-        if (!currentFrame?.frameId) {
-            logWarn('setDebugFrame: could not select a stack frame');
-            return;
-        }
-        logDebug(`setDebugFrame: now at frameId=${currentFrame.frameId}`);
-    }
-
-    // Already at the target frame
-    if (currentFrame.frameId === frameId) {
-        logDebug(`setDebugFrame: already at target frame ${frameId}`);
-        return;
-    }
-
-    // Fetch all stack frames from DAP to determine current & target positions
-    const threadId = currentFrame.threadId;
-    let frames: Array<{ id: number }> = [];
+async function navigateCallStack(command: string): Promise<void> {
+    let listener: Disposable | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    // The native navigation commands can return before the extension host sees the new focus.
+    const changed = new Promise<void>((resolve) => {
+        listener = debug.onDidChangeActiveStackItem(() => resolve());
+        timeout = setTimeout(resolve, FRAME_FOCUS_TIMEOUT_MS);
+    });
     try {
-        const response = await debug.activeDebugSession.customRequest('stackTrace', {
-            threadId,
-            startFrame: 0,
-            levels: 100,
-        });
-        frames = response?.stackFrames ?? [];
-        logDebug(`setDebugFrame: fetched ${frames.length} frames from DAP`);
-    } catch (e) {
-        logWarn('setDebugFrame: could not fetch stack frames for positioning', e);
+        await commands.executeCommand(command);
+        await changed;
+    } finally {
+        listener?.dispose();
+        clearTimeout(timeout);
+    }
+}
+
+async function openCallStack(message: string): Promise<void> {
+    logWarn(message);
+    await commands.executeCommand('workbench.debug.action.focusCallStackView');
+    void window.showInformationMessage(message);
+}
+
+async function focusStackFrame(target: StackFrameReference): Promise<void> {
+    const active = debug.activeStackItem;
+    if (!isTargetThread(active, target)) {
+        await openCallStack('Select the paused thread for this frame in the VS Code Call Stack.');
+        return;
+    }
+    const frame = getFramePosition(target);
+    if (!frame) {
+        await openCallStack('This frame is no longer available. Select a frame in the VS Code Call Stack.');
+        return;
     }
 
-    const getCurrentFrameId = () => (debug.activeStackItem as DebugStackFrame)?.frameId;
-    const currentId = getCurrentFrameId();
-    const currentIndex = frames.findIndex((f) => f.id === currentId);
-    const targetIndex = frames.findIndex((f) => f.id === frameId);
+    function getActiveIndex(): number {
+        const item = debug.activeStackItem;
+        return isTargetThread(item, target) && 'frameId' in item
+            ? getFramePosition({ ...target, frameId: item.frameId })?.index ?? -1
+            : -1;
+    }
 
-    if (currentIndex >= 0 && targetIndex >= 0) {
-        // Navigate by position — bidirectionally
-        const steps = targetIndex - currentIndex;
-        logDebug(`setDebugFrame: currentIndex=${currentIndex}, targetIndex=${targetIndex}, steps=${steps}`);
+    const targetIndex = frame.index;
+    let index = getActiveIndex();
+    if (index === targetIndex) {
+        return;
+    }
+    if (frame.skipped) {
+        await openCallStack('Expand the hidden frames in the VS Code Call Stack to select this frame.');
+        return;
+    }
 
-        if (steps > 0) {
-            for (let i = 0; i < steps; i++) {
-                if (shouldAbort()) {
-                    return;
-                }
-                await commands.executeCommand('workbench.action.debug.callStackUp');
-                await delay(FRAME_SWITCH_DELAY_MS);
+    if (index === -1 || targetIndex === 0) {
+        await navigateCallStack('workbench.action.debug.callStackTop');
+        index = getActiveIndex();
+    }
+    if (index !== -1 && index !== targetIndex) {
+        const down = index < targetIndex;
+        const command = down ? 'workbench.action.debug.callStackDown' : 'workbench.action.debug.callStackUp';
+        while (index !== targetIndex) {
+            await navigateCallStack(command);
+            const next = getActiveIndex();
+            const progressed = down ? index < next && next <= targetIndex : targetIndex <= next && next < index;
+            if (!progressed) {
+                break;
             }
-        } else if (steps < 0) {
-            for (let i = 0; i < -steps; i++) {
-                if (shouldAbort()) {
-                    return;
-                }
-                await commands.executeCommand('workbench.action.debug.callStackDown');
-                await delay(FRAME_SWITCH_DELAY_MS);
-            }
+            index = next;
         }
+    }
 
-        logDebug(`setDebugFrame: reached target frame ${frameId} in ${Date.now() - startTime}ms`);
-    } else {
-        // Fallback: original up-only loop when DAP positions aren't available
-        logDebug('setDebugFrame: positions unknown, using up-only fallback');
-        let attempts = 0;
-        while (attempts < 20) {
-            if (shouldAbort()) {
-                return;
-            }
-
-            const cur = (debug.activeStackItem as DebugStackFrame)?.frameId;
-            if (cur === frameId) {
-                logDebug(`setDebugFrame: reached target frame ${frameId} after ${attempts} attempts (fallback)`);
-                return;
-            }
-
-            await commands.executeCommand('workbench.action.debug.callStackUp');
-            attempts++;
-            await delay(FRAME_SWITCH_DELAY_MS);
-        }
+    if (index !== targetIndex) {
+        await openCallStack('Select this frame in the VS Code Call Stack.');
     }
 }
 
@@ -170,13 +147,12 @@ export const FrontendApi = {
             return undefined;
         }
     },
-    setFrameId: async (frameId: number) => {
-        const start = Date.now();
-        logDebug(`FrontendApi.setFrameId: ${frameId}`);
-        try {
-            await setDebugFrame(frameId);
-        } finally {
-            logDebug(`FrontendApi.setFrameId completed in ${Date.now() - start}ms`);
-        }
+    focusStackFrame: (frame: StackFrameReference) => {
+        // Keep repeated clicks from issuing overlapping native navigation commands.
+        pendingFrameFocus = pendingFrameFocus.then(() => focusStackFrame(frame)).catch((error) => {
+            logError('Failed to focus stack frame:', error);
+            void window.showWarningMessage('Could not switch frames. Use the VS Code Call Stack to select a frame.');
+        });
+        return pendingFrameFocus;
     },
 } as ComlinkBackendApi;

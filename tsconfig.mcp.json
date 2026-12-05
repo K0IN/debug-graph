@@ -1,0 +1,10 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "module": "Preserve",
+        "moduleResolution": "Bundler",
+        "noEmit": true
+    },
+    "files": ["src/mcp/mcp-server.ts"],
+    "include": []
+}

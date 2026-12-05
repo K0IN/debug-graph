@@ -5,12 +5,24 @@ export async function executeWithBreakpoints(debugConfig: vscode.DebugConfigurat
   vscode.debug.removeBreakpoints(vscode.debug.breakpoints);
   vscode.debug.addBreakpoints(breakpoints);
 
+  let subscription: vscode.Disposable | undefined;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   const onStackItemChanged = new Promise<void>((resolve, reject) => {
-    vscode.debug.onDidChangeActiveStackItem(() => resolve());
-    setTimeout(() => reject(), timeoutMs);
+    subscription = vscode.debug.onDidChangeActiveStackItem((item) => {
+      if (item && 'frameId' in item && item.session.name === debugConfig.name) {
+        resolve();
+      }
+    });
+    timeout = setTimeout(() => reject(new Error('Timed out waiting for a paused stack frame')), timeoutMs);
   });
 
-  const started = await vscode.debug.startDebugging(undefined, debugConfig);
-  assert.ok(started, 'Failed to start debugging');
-  await onStackItemChanged; // wait for the first stack frame to be available
+  try {
+    const started = vscode.debug.startDebugging(undefined, debugConfig).then((success) => {
+      assert.ok(success, 'Failed to start debugging');
+    });
+    await Promise.all([started, onStackItemChanged]);
+  } finally {
+    subscription?.dispose();
+    clearTimeout(timeout);
+  }
 }

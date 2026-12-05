@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CallLocation } from 'shared/src';
+import type { CallLocation, StackFrameReference } from 'shared/src';
 import { useStacktraceManagement } from '../composables/useStacktraceManagement';
 
 const props = defineProps<{
@@ -8,7 +8,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   openFile: [path: string, line: number];
-  setStackFrameId: [frameId: number];
+  focusStackFrame: [frame: StackFrameReference];
 }>();
 
 const { getRealLineNumber } = useStacktraceManagement();
@@ -22,7 +22,8 @@ function openFile() {
 }
 
 function switchToStackFrame() {
-  emit('setStackFrameId', props.traceFrame.frameId);
+  const { sessionId, threadId, frameId } = props.traceFrame;
+  emit('focusStackFrame', { sessionId, threadId, frameId });
 }
 </script>
 

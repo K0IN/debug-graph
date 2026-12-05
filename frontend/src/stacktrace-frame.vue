@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CallLocation } from 'shared/src';
+import type { CallLocation, StackFrameReference } from 'shared/src';
 import StacktraceHeader from './components/StacktraceHeader.vue';
 import StacktraceMonacoEditor from './components/StacktraceMonacoEditor.vue';
 
@@ -10,15 +10,15 @@ defineProps<{
 
 const emit = defineEmits<{
   openFile: [path: string, line: number];
-  setStackFrameId: [frameId: number];
+  focusStackFrame: [frame: StackFrameReference];
 }>();
 
 function handleOpenFile(path: string, line: number) {
   emit('openFile', path, line);
 }
 
-function handleSetStackFrameId(frameId: number) {
-  emit('setStackFrameId', frameId);
+function handleFocusStackFrame(frame: StackFrameReference) {
+  emit('focusStackFrame', frame);
 }
 </script>
 
@@ -27,7 +27,7 @@ function handleSetStackFrameId(frameId: number) {
     <StacktraceHeader
       :trace-frame="traceFrame"
       @open-file="handleOpenFile"
-      @set-stack-frame-id="handleSetStackFrameId"
+      @focus-stack-frame="handleFocusStackFrame"
     />
     <StacktraceMonacoEditor
       style="grid-area: code"
@@ -44,9 +44,9 @@ function handleSetStackFrameId(frameId: number) {
   outline: 1px solid var(--vscode-panel-border);
   gap: 6px;
   grid-template-areas:
-    'path path focus'
-    'code code code';
-  grid-template-columns: 1fr 1fr auto;
+    'path focus'
+    'code code';
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
   grid-template-rows: auto min-content;
   min-height: 80px;
   /* Prevent collapse */

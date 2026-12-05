@@ -1,7 +1,7 @@
 import { CallLocation, StackTraceInfo, SerializedRange, ValueLookupResult, VariableInfo } from "shared/src";
 import * as assert from 'assert';
 
-type MaybePath = Omit<CallLocation, 'file' | 'frameId'> & { file?: string, frameId?: number };
+type MaybePath = Omit<CallLocation, 'file' | 'frameId' | 'sessionId' | 'threadId'> & { file?: string, frameId?: number };
 
 function validateSerializedRange(value: SerializedRange, expected: SerializedRange) {
   assert.equal(value.startLine, expected.startLine, "Start line does not match");
