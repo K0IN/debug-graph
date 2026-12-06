@@ -8,6 +8,9 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # Trusted Publishing (OIDC), no VS_TOKEN needed
 
     steps:
       - name: Checkout repository
@@ -30,7 +33,5 @@ jobs:
       - name: Build and Package
         run: npm run vscode:bundle
 
-      - name: Publish to VSCode Marketplace
-        env:
-          VSCE_PAT: ${{ secrets.VS_TOKEN }} # Use the marketplace token stored in GitHub Secrets
-        run: npm run vscode:publish
+      - name: Publish to VSCode Marketplace (Trusted Publishing)
+        run: npx --yes @vscode/vsce@4 publish --oidc --packagePath *.vsix
